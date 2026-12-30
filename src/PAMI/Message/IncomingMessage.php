@@ -126,6 +126,22 @@ abstract class IncomingMessage extends Message
     }
 
     /**
+     * Adds a key parsed from an incoming AMI message without outgoing CRLF rejection,
+     * since Asterisk incoming messages (e.g. multi-line Command responses and
+     * URL-decoded AsyncAGI Env/Result headers) legitimately contain newlines.
+     *
+     * @param string $key   Key name (i.e: Event).
+     * @param string $value Key value.
+     *
+     * @return void
+     */
+    protected function setKey($key, $value)
+    {
+        $key = strtolower((string)$key);
+        $this->keys[$key] = (string)$value;
+    }
+
+    /**
      * Constructor.
      *
      * @param string $rawContent Original message as received from ami.

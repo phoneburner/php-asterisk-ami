@@ -1110,6 +1110,236 @@ class Test_Client extends \PHPUnit_Framework_TestCase
         $this->assertEquals($varChan1, $event->getChannelVariables());
         $this->assertEquals($channelVars, $event->getAllChannelVariables());
     }
+
+    /**
+     * @test
+     */
+    public function can_redact_secret_in_debug_log()
+    {
+        global $mock_stream_socket_client;
+        global $mock_stream_set_blocking;
+        global $mockTime;
+        global $standardAMIStart;
+        $mockTime = true;
+        $mock_stream_socket_client = true;
+        $mock_stream_set_blocking = true;
+        $secret = 'SuperSecret123!';
+        $options = array(
+            'host' => '2.3.4.5',
+            'scheme' => 'tcp://',
+            'port' => 9999,
+            'username' => 'asd',
+            'secret' => $secret,
+            'connect_timeout' => 10,
+            'read_timeout' => 10
+        );
+        $write = array(
+            "action: Login\r\nactionid: 1432.123\r\nusername: asd\r\nsecret: " . $secret . "\r\n"
+        );
+        setFgetsMock($standardAMIStart, $write);
+        $logger = new SpyDebugLogger();
+        $client = new \PAMI\Client\Impl\ClientImpl($options);
+        $client->setLogger($logger);
+        $client->open();
+
+        $foundSendingLog = false;
+        foreach ($logger->messages as $loggedMessage) {
+            $this->assertFalse(
+                strpos($loggedMessage, $secret),
+                'AMI secret must not appear in debug logs.'
+            );
+            if (strpos($loggedMessage, '------ Sending: ------') !== false) {
+                $foundSendingLog = true;
+                $this->assertNotFalse(
+                    strpos($loggedMessage, 'secret: [REDACTED]'),
+                    'Debug log must contain redacted secret header.'
+                );
+            }
+        }
+        $this->assertTrue($foundSendingLog);
+
+        // Verify case-insensitive secret redaction for mixed/upper-case header names.
+        $logger->messages = array();
+        $rawBody = "Action: Login\r\nActionID: 1432.123\r\nUsername: asd\r\n"
+            . "Secret: MixedCaseSecret!\r\nSECRET:UpperSecret!\r\n";
+        $rawAction = new RawOutgoingMessage('1432.123', $rawBody . "\r\n");
+        $response = array(
+            'Response: Success',
+            'ActionID: 1432.123',
+            ''
+        );
+        setFgetsMock($response, array($rawBody));
+        $client->send($rawAction);
+
+        foreach ($logger->messages as $loggedMessage) {
+            $this->assertFalse(strpos($loggedMessage, 'MixedCaseSecret!'));
+            $this->assertFalse(strpos($loggedMessage, 'UpperSecret!'));
+        }
+        $this->assertNotFalse(strpos($logger->messages[0], 'secret: [REDACTED]'));
+    }
+
+    /**
+     * @test
+     */
+    public function cannot_inject_crlf_or_nul_or_equals_in_variable()
+    {
+        $action = new \PAMI\Message\Action\LoginAction('a', 'b');
+
+        $invalidKeys = array(
+            "bad\r\nkey",
+            "bad\nkey",
+            "bad\rkey",
+            "bad\0key",
+            "bad=key"
+        );
+        foreach ($invalidKeys as $badKey) {
+            try {
+                $action->setVariable($badKey, 'value');
+                $this->fail('Expected PAMIException for invalid variable key.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+        }
+
+        $invalidValues = array(
+            "val\r\nAction: Command\r\nCommand: id",
+            "val\nAction: Ping",
+            "val\rAction: Ping",
+            "val\0extra"
+        );
+        foreach ($invalidValues as $badValue) {
+            try {
+                $action->setVariable('validKey', $badValue);
+                $this->fail('Expected PAMIException for invalid variable value.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+            try {
+                $action->setVariable('validKey', array('safe', $badValue));
+                $this->fail('Expected PAMIException for invalid array variable value.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+        }
+
+        // Valid values containing ':' and '=' must still be allowed.
+        $action->setVariable('callback', 'https://example.com:8443/hook?a=1&b=2');
+        $this->assertEquals(
+            'https://example.com:8443/hook?a=1&b=2',
+            $action->getVariable('callback')
+        );
+        $this->assertNotFalse(
+            strpos($action->serialize(), 'Variable: callback=https://example.com:8443/hook?a=1&b=2')
+        );
+    }
+
+    /**
+     * @test
+     */
+    public function cannot_serialize_bypassed_injected_keys_or_variables()
+    {
+        $keysProp = new \ReflectionProperty('\PAMI\Message\Message', 'keys');
+        $keysProp->setAccessible(true);
+        $varsProp = new \ReflectionProperty('\PAMI\Message\Message', 'variables');
+        $varsProp->setAccessible(true);
+
+        $badKeyCases = array(
+            array('action' => 'Ping', 'bad:key' => 'val'),
+            array('action' => 'Ping', "bad\nkey" => 'val'),
+            array('action' => "Ping\r\nAction: Command"),
+            array('action' => "Ping\0null")
+        );
+        foreach ($badKeyCases as $keys) {
+            $action = new \PAMI\Message\Action\PingAction();
+            $keysProp->setValue($action, $keys);
+            try {
+                $action->serialize();
+                $this->fail('Expected PAMIException when serializing injected header.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+        }
+
+        $badVarCases = array(
+            array('bad=key' => 'val'),
+            array("bad\r\nkey" => 'val'),
+            array('ok' => "val\r\nAction: Command"),
+            array('ok' => array('safe', "val\0null"))
+        );
+        foreach ($badVarCases as $vars) {
+            $action = new \PAMI\Message\Action\PingAction();
+            $varsProp->setValue($action, $vars);
+            try {
+                $action->serialize();
+                $this->fail('Expected PAMIException when serializing injected variable.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function can_parse_multiline_incoming_response_and_async_agi_events()
+    {
+        $rawResponse = implode("\r\n", array(
+            'Response: Follows',
+            'Privilege: Command',
+            'ActionID: 1432.123',
+            "Line 1\nLine 2\n--END COMMAND--"
+        ));
+        $response = new \PAMI\Message\Response\ResponseMessage($rawResponse);
+        $this->assertTrue($response->isSuccess());
+        $this->assertEquals('1432.123', $response->getActionID());
+
+        $rawStart = implode("\r\n", array(
+            'Event: AsyncAGIStart',
+            'Privilege: agi,all',
+            'Channel: SIP/100-00000001',
+            'Env: agi_request%3A%20async%0Aagi_channel%3A%20SIP%2F100-00000001%0A'
+        ));
+        $startEvent = new \PAMI\Message\Event\AsyncAGIStartEvent($rawStart);
+        $this->assertEquals(
+            "agi_request: async\nagi_channel: SIP/100-00000001\n",
+            $startEvent->getEnv()
+        );
+
+        $rawExec = implode("\r\n", array(
+            'Event: AsyncAGIExec',
+            'Privilege: agi,all',
+            'Channel: SIP/100-00000001',
+            'CommandID: cmd-1',
+            'Result: 200%20result%3D0%0A'
+        ));
+        $execEvent = new \PAMI\Message\Event\AsyncAGIExecEvent($rawExec);
+        $this->assertEquals("200 result=0\n", $execEvent->getResult());
+    }
+}
+class SpyDebugLogger extends \Psr\Log\AbstractLogger
+{
+    public $messages = array();
+
+    public function log($level, $message, array $context = array()): void
+    {
+        $this->messages[] = (string)$message;
+    }
+}
+class RawOutgoingMessage extends \PAMI\Message\OutgoingMessage
+{
+    private $raw;
+
+    public function __construct($actionId, $raw)
+    {
+        parent::__construct();
+        $this->setKey('ActionID', $actionId);
+        $this->raw = $raw;
+    }
+
+    public function serialize()
+    {
+        return $this->raw;
+    }
 }
 class SomeListenerClass implements \PAMI\Listener\IEventListener
 {

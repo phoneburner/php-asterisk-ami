@@ -389,6 +389,22 @@ class ClientImpl implements IClient
     }
 
     /**
+     * Redacts sensitive AMI headers (such as Secret) before logging.
+     *
+     * @param string $message Serialized AMI message.
+     *
+     * @return string
+     */
+    private function redactSensitiveHeaders($message)
+    {
+        $redacted = preg_replace('/^secret:[^\r\n]*/im', 'secret: [REDACTED]', $message);
+        if ($redacted === null) {
+            return '[REDACTED]';
+        }
+        return $redacted;
+    }
+
+    /**
      * Sends a message to ami.
      *
      * @param \PAMI\Message\OutgoingMessage $message Message to send.
@@ -402,7 +418,7 @@ class ClientImpl implements IClient
         $messageToSend = $message->serialize();
         $length = strlen($messageToSend);
         $this->logger->debug(
-            '------ Sending: ------ ' . "\n" . $messageToSend . '----------'
+            '------ Sending: ------ ' . "\n" . $this->redactSensitiveHeaders($messageToSend) . '----------'
         );
         $this->lastActionId = $message->getActionId();
         if (@fwrite($this->socket, $messageToSend) < $length) {

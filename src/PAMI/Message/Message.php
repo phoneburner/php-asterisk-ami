@@ -28,6 +28,8 @@
  */
 namespace PAMI\Message;
 
+use PAMI\Exception\PAMIException;
+
 /**
  * A generic ami message, in-or-outbound.
  *
@@ -99,16 +101,105 @@ abstract class Message
     }
 
     /**
+     * Converts a scalar or stringable value to string, rejecting arrays, resources,
+     * and non-stringable objects.
+     *
+     * @param mixed  $value   Value to convert.
+     * @param string $context Context label for error messages.
+     *
+     * @throws PAMIException
+     * @return string
+     */
+    private function stringifyValue($value, $context)
+    {
+        if (is_array($value)
+            || is_resource($value)
+            || (is_object($value) && !method_exists($value, '__toString'))
+        ) {
+            throw new PAMIException(
+                'Invalid AMI ' . $context . ': must be a scalar or stringable value.'
+            );
+        }
+        return (string)$value;
+    }
+
+    /**
+     * Validates an AMI header key against protocol injection characters.
+     *
+     * @param string $key Header key name.
+     *
+     * @throws PAMIException
+     * @return void
+     */
+    private function validateHeaderKey($key)
+    {
+        if (preg_match('/[\r\n\x00:]/', $key) !== 0) {
+            throw new PAMIException(
+                'Invalid AMI header key: must not contain CR, LF, NUL, or colon.'
+            );
+        }
+    }
+
+    /**
+     * Validates an AMI header or variable value against protocol injection characters.
+     *
+     * @param string $value Header or variable value.
+     *
+     * @throws PAMIException
+     * @return void
+     */
+    private function validateHeaderValue($value)
+    {
+        if (preg_match('/[\r\n\x00]/', $value) !== 0) {
+            throw new PAMIException(
+                'Invalid AMI header value: must not contain CR, LF, or NUL.'
+            );
+        }
+    }
+
+    /**
+     * Validates an AMI variable key against protocol injection characters.
+     *
+     * @param string $key Variable name.
+     *
+     * @throws PAMIException
+     * @return void
+     */
+    private function validateVariableKey($key)
+    {
+        if (preg_match('/[\r\n\x00=]/', $key) !== 0) {
+            throw new PAMIException(
+                'Invalid AMI variable key: must not contain CR, LF, NUL, or equals sign.'
+            );
+        }
+    }
+
+    /**
      * Adds a variable to this message.
      *
-     * @param string $key   Variable name.
-     * @param string $value Variable value.
+     * @param string          $key   Variable name.
+     * @param string|string[] $value Variable value.
      *
+     * @throws PAMIException
      * @return void
      */
     public function setVariable($key, $value)
     {
-        $this->variables[$key] = $value;
+        $key = $this->stringifyValue($key, 'variable key');
+        $this->validateVariableKey($key);
+        if (is_array($value)) {
+            $validatedValues = array();
+            foreach ($value as $idx => $singleValue) {
+                $strValue = $this->stringifyValue($singleValue, 'variable value');
+                $this->validateHeaderValue($strValue);
+                $validatedValues[$idx] = is_object($singleValue) ? $strValue : $singleValue;
+            }
+            $this->variables[$key] = $validatedValues;
+        } else {
+            $strValue = $this->stringifyValue($value, 'variable value');
+            $this->validateHeaderValue($strValue);
+            $this->variables[$key] = is_object($value) ? $strValue : $value;
+        }
     }
 
     /**
@@ -132,12 +223,16 @@ abstract class Message
      * @param string $key   Key name (i.e: Action).
      * @param string $value Key value.
      *
+     * @throws PAMIException
      * @return void
      */
     protected function setKey($key, $value)
     {
-        $key = strtolower((string)$key);
-        $this->keys[$key] = (string)$value;
+        $key = strtolower($this->stringifyValue($key, 'header key'));
+        $value = $this->stringifyValue($value, 'header value');
+        $this->validateHeaderKey($key);
+        $this->validateHeaderValue($value);
+        $this->keys[$key] = $value;
     }
 
     /**
@@ -192,10 +287,15 @@ abstract class Message
      * @param string $key
      * @param string $value
      *
+     * @throws PAMIException
      * @return string
      */
     private function serializeVariable($key, $value)
     {
+        $key = $this->stringifyValue($key, 'variable key');
+        $value = $this->stringifyValue($value, 'variable value');
+        $this->validateVariableKey($key);
+        $this->validateHeaderValue($value);
         return "Variable: $key=$value";
     }
 
@@ -203,12 +303,17 @@ abstract class Message
      * Gives a string representation for this message, ready to be sent to
      * ami.
      *
+     * @throws PAMIException
      * @return string
      */
     public function serialize()
     {
         $result = array();
         foreach ($this->getKeys() as $k => $v) {
+            $k = $this->stringifyValue($k, 'header key');
+            $v = $this->stringifyValue($v, 'header value');
+            $this->validateHeaderKey($k);
+            $this->validateHeaderValue($v);
             $result[] = $k . ': ' . $v;
         }
         foreach ($this->getVariables() as $k => $v) {
