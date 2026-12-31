@@ -1714,5 +1714,72 @@ class Test_Actions extends \PHPUnit_Framework_TestCase
 
         $client = $this->_start($writeDelete, $actionDelete);
     }
+
+    /**
+     * @test
+     */
+    public function cannot_inject_crlf_or_nul_in_header_values()
+    {
+        $payloads = array(
+            "foo\r\nAction: Command\r\nCommand: id",
+            "foo\nAction: Ping",
+            "foo\rAction: Ping",
+            "foo\0bar"
+        );
+
+        foreach ($payloads as $payload) {
+            try {
+                new \PAMI\Message\Action\LoginAction($payload, 'secret');
+                $this->fail('Expected PAMIException for injected LoginAction username.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+
+            try {
+                new \PAMI\Message\Action\LoginAction('user', $payload);
+                $this->fail('Expected PAMIException for injected LoginAction secret.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+
+            try {
+                new \PAMI\Message\Action\CommandAction($payload);
+                $this->fail('Expected PAMIException for injected CommandAction command.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+
+            try {
+                $ping = new \PAMI\Message\Action\PingAction();
+                $ping->setActionID($payload);
+                $this->fail('Expected PAMIException for injected ActionID.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function cannot_inject_colon_crlf_or_nul_in_header_keys()
+    {
+        $invalidKeys = array(
+            'Header:Injected',
+            "Header\r\nAction",
+            "Header\nAction",
+            "Header\rAction",
+            "Header\0Null"
+        );
+
+        foreach ($invalidKeys as $badKey) {
+            try {
+                new \PAMI\Message\Action\UserEventAction('FooEvent', array($badKey => 'Bar'));
+                $this->fail('Expected PAMIException for invalid header key.');
+            } catch (\PAMI\Exception\PAMIException $e) {
+                $this->assertInstanceOf('\PAMI\Exception\PAMIException', $e);
+            }
+        }
+    }
 }
 }
